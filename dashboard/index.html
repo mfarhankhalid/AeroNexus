@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AeroNexus - Live Command Center</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;600;700&family=Roboto+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link rel="stylesheet" href="/style.css?v=3">
+    <script src="/chart.umd.js?v=2" defer></script>
+    <script src="/script.js?v=2" defer></script>
+</head>
+<body class="h-screen w-screen flex flex-col p-4 gap-4">
+
+    <div class="crt-overlay"></div>
+
+    <!-- Header -->
+    <header class="flex justify-between items-center panel p-4 shrink-0 border-t-4 border-t-teal-500">
+        <div class="flex items-center gap-4">
+            <button id="sidebar-toggle" class="icon-button text-teal-400" aria-label="Toggle Mission Controls"><i class="fa-solid fa-sliders" style="width: 20px; height: 20px;"></i></button>
+            <i class="fa-solid fa-jet-fighter-up text-3xl text-teal-500" style="width: 30px; height: 30px;"></i>
+            <div>
+                <h1 class="text-2xl font-bold tracking-wider">AeroNexus<span class="text-teal-500">_</span></h1>
+                <p class="text-xs text-slate-400 mono uppercase tracking-widest">Multi-Model Fusion Center [LIVE]</p>
+            </div>
+        </div>
+
+        <!-- Navigation Tabs -->
+        <nav class="flex gap-2">
+            <button class="tab" aria-selected="true" data-tab="overview">Overview</button>
+            <button class="tab" aria-selected="false" data-tab="m1">M1 Maint.</button>
+            <button class="tab" aria-selected="false" data-tab="m2">M2 Traj.</button>
+            <button class="tab" aria-selected="false" data-tab="m3">M3 Recog.</button>
+            <button class="tab" aria-selected="false" data-tab="m4">M4 Readiness</button>
+            <button class="tab" aria-selected="false" data-tab="explain">Explainability</button>
+        </nav>
+
+        <div class="flex gap-6 items-center">
+            <div class="text-right">
+                <p class="text-xs text-slate-400 mono">SYSTEM STATUS</p>
+                <p class="text-sm text-emerald-400 mono font-bold"><i class="fa-solid fa-circle-check mr-1" style="width: 14px; height: 14px;"></i> NOMINAL</p>
+            </div>
+            <div class="text-right">
+                <p class="text-xs text-slate-400 mono">LOCAL TIME</p>
+                <p class="text-sm text-slate-200 mono" id="clock">00:00:00</p>
+            </div>
+        </div>
+    </header>
+
+    <!-- Drawer Control Panel -->
+    <aside id="control-panel" class="panel p-4 hidden absolute top-20 left-4 z-40 w-80 bg-slate-900/95 border border-slate-700 shadow-2xl flex flex-col gap-4 max-h-[80vh] overflow-y-auto">
+        <div class="flex justify-between items-center border-b border-slate-800 pb-2">
+            <h2 class="text-sm uppercase tracking-widest font-semibold text-teal-400">Mission Controls</h2>
+            <button id="sidebar-close" class="icon-button text-slate-400 hover:text-white" aria-label="Close Controls"><i class="fa-solid fa-xmark" style="width: 16px; height: 16px;"></i></button>
+        </div>
+        <!-- Presets -->
+        <div>
+            <h3 class="text-xs mono text-slate-400 mb-2">PRESET SCENARIOS</h3>
+            <div class="flex flex-col gap-2">
+                <button class="preset-btn p-2 bg-slate-800 rounded text-left text-xs mono hover:bg-teal-900/40 border border-slate-700" data-preset="nominal">Nominal Flight</button>
+                <button class="preset-btn p-2 bg-slate-800 rounded text-left text-xs mono hover:bg-teal-900/40 border border-slate-700" data-preset="wear">Engine Wear Alert</button>
+                <button class="preset-btn p-2 bg-slate-800 rounded text-left text-xs mono hover:bg-teal-900/40 border border-slate-700" data-preset="storm">Severe Storm & Backlog</button>
+            </div>
+        </div>
+        <!-- M1 Controls -->
+        <div>
+            <h3 class="text-xs mono text-slate-400 mb-2">M1 & M2 / M3 CONFIG</h3>
+            <div class="space-y-2">
+                <div>
+                    <label class="text-[10px] mono text-slate-500">C-MAPSS Subset</label>
+                    <select id="subset-select" class="w-full bg-slate-950 border border-slate-700 text-xs mono p-1 rounded text-white">
+                        <option value="FD001">FD001</option>
+                        <option value="FD002">FD002</option>
+                        <option value="FD003">FD003</option>
+                        <option value="FD004">FD004</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="text-[10px] mono text-slate-500">Engine ID (<span id="engine-value">1</span>)</label>
+                    <input type="range" id="engine-slider" min="1" max="100" value="1" class="w-full accent-teal-500">
+                </div>
+                <div>
+                    <label class="text-[10px] mono text-slate-500">Trajectory Scenario</label>
+                    <select id="traj-select" class="w-full bg-slate-950 border border-slate-700 text-xs mono p-1 rounded text-white">
+                        <option value="Normal Corridor">Normal Corridor</option>
+                        <option value="Minor Route Deviation">Minor Route Deviation</option>
+                        <option value="Severe Altitude Anomaly">Severe Altitude Anomaly</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="text-[10px] mono text-slate-500">Recognition View</label>
+                    <select id="recog-select" class="w-full bg-slate-950 border border-slate-700 text-xs mono p-1 rounded text-white">
+                        <option value="Clear Apron View">Clear Apron View</option>
+                        <option value="Partial Occlusion">Partial Occlusion</option>
+                        <option value="Unscheduled Ramp Occupancy">Unscheduled Ramp Occupancy</option>
+                    </select>
+                </div>
+            </div>
+        </div>
+        <!-- Module Toggles -->
+        <div>
+            <h3 class="text-xs mono text-slate-400 mb-2">MODULE STATUS</h3>
+            <div class="grid grid-cols-2 gap-2 text-xs mono">
+                <label class="flex items-center gap-2"><input type="checkbox" id="toggle-m1" checked> M1</label>
+                <label class="flex items-center gap-2"><input type="checkbox" id="toggle-m2" checked> M2</label>
+                <label class="flex items-center gap-2"><input type="checkbox" id="toggle-m3" checked> M3</label>
+                <label class="flex items-center gap-2"><input type="checkbox" id="toggle-m4" checked> M4</label>
+            </div>
+        </div>
+    </aside>
+
+    <!-- Main Content Panels -->
+    <div class="flex-1 min-h-0 overflow-y-auto">
+        <!-- Overview Tab -->
+        <section id="panel-overview" class="tab-panel grid grid-cols-12 gap-4 h-full">
+            <!-- Left Column: Vision & Maintenance -->
+            <div class="col-span-3 flex flex-col gap-4 min-h-0">
+                <div class="panel p-4 flex-1 flex flex-col min-h-0">
+                    <h2 class="text-sm uppercase tracking-widest font-semibold text-teal-400"><i class="fa-solid fa-camera-retro mr-2" style="width: 16px; height: 16px;"></i>M3: Vision Classify</h2>
+                    <div class="relative w-full aspect-video bg-black rounded border border-slate-700 overflow-hidden flex items-center justify-center mt-3">
+                        <i class="fa-solid fa-crosshairs absolute text-teal-500 opacity-50 text-4xl" style="width: 36px; height: 36px;"></i>
+                        <img id="target-img" src="https://images.stockcake.com/public/0/2/4/02458bc3-b76d-49da-84a5-c9c912bf276e_large/jets-amid-storm-stockcake.jpg" class="w-full h-full object-cover opacity-60" alt="Target">
+                        <div class="absolute bottom-2 left-2 bg-black/80 px-2 py-1 rounded border border-teal-900">
+                            <p class="mono text-xs text-teal-400" id="vision-class">CLASS: F-16 Falcon</p>
+                        </div>
+                    </div>
+                    <div class="mt-3 feed-container flex-1" id="vision-feed"></div>
+                </div>
+                <div class="panel p-4 flex-1 flex flex-col min-h-0">
+                    <h2 class="text-sm uppercase tracking-widest font-semibold text-amber-500"><i class="fa-solid fa-wrench mr-2" style="width: 16px; height: 16px;"></i>M1: Engine Prognostics</h2>
+                    <div class="space-y-4 flex-1 overflow-y-auto pr-2 mt-3" id="m1-overview-bars">
+                        <div>
+                            <div class="flex justify-between text-xs mono mb-1">
+                                <span class="text-slate-300">Fleet ID: Alpha-1 (L)</span>
+                                <span class="text-emerald-400">RUL: 142 Cycles</span>
+                            </div>
+                            <div class="progress-bar-bg"><div class="progress-bar-fill bg-emerald-500" style="width: 80%;"></div></div>
+                        </div>
+                        <div>
+                            <div class="flex justify-between text-xs mono mb-1">
+                                <span class="text-slate-300">Fleet ID: Alpha-1 (R)</span>
+                                <span class="text-emerald-400">RUL: 138 Cycles</span>
+                            </div>
+                            <div class="progress-bar-bg"><div class="progress-bar-fill bg-emerald-500" style="width: 76%;"></div></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <!-- Center Column: Radar Map -->
+            <div class="col-span-6 panel p-1 relative flex flex-col">
+                <div class="absolute top-4 left-4 z-10 flex gap-2">
+                    <span class="bg-black/80 border border-slate-700 px-3 py-1 rounded text-xs mono text-teal-400 shadow"><i class="fa-solid fa-satellite-dish mr-2" style="width: 14px; height: 14px;"></i>M2: Surveillance Domain</span>
+                </div>
+                <div id="radar-container" class="flex-1 w-full relative">
+                    <div class="radar-grid"></div>
+                    <canvas id="radarCanvas" class="absolute inset-0 w-full h-full"></canvas>
+                </div>
+            </div>
+            <!-- Right Column: Tactics & Log -->
+            <div class="col-span-3 flex flex-col gap-4 min-h-0">
+                <div class="panel p-4 flex-1 flex flex-col min-h-0">
+                    <h2 class="text-sm uppercase tracking-widest font-semibold text-blue-400"><i class="fa-solid fa-crosshairs mr-2" style="width: 16px; height: 16px;"></i>M4: Tactics Engine</h2>
+                    <div class="flex-1 flex flex-col items-center justify-center relative">
+                        <svg viewBox="0 0 100 100" class="w-32 h-32 transform -rotate-90" width="128" height="128">
+                            <circle cx="50" cy="50" r="45" fill="transparent" stroke="#1e293b" stroke-width="8"></circle>
+                            <circle id="engagement-gauge" cx="50" cy="50" r="45" fill="transparent" stroke="#3b82f6" stroke-width="8" stroke-dasharray="283" stroke-dashoffset="56" class="transition-all duration-1000"></circle>
+                        </svg>
+                        <div class="absolute inset-0 flex flex-col items-center justify-center">
+                            <span class="text-3xl font-bold text-white mono" id="engagement-score">82</span>
+                        </div>
+                    </div>
+                </div>
+                <div class="panel p-4 flex-1 flex flex-col min-h-0 border-t-4 border-t-slate-500">
+                    <h2 class="text-sm uppercase tracking-widest font-semibold text-white"><i class="fa-solid fa-layer-group mr-2" style="width: 16px; height: 16px;"></i>Decision Fusion</h2>
+                    <div class="feed-container flex-1 bg-black/30 p-2 rounded border border-slate-800" id="fusion-log"></div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Detail Tabs Panels -->
+        <section id="panel-m1" class="tab-panel p-4 flex flex-col gap-4" hidden>
+            <div class="grid grid-cols-2 gap-4">
+                <div class="panel p-4">
+                    <h3 class="text-sm uppercase tracking-widest font-semibold text-amber-500 mb-3">M1 Benchmark Comparison</h3>
+                    <div class="h-64"><canvas id="m1-metrics-canvas"></canvas></div>
+                </div>
+                <div class="panel p-4">
+                    <h3 class="text-sm uppercase tracking-widest font-semibold text-amber-500 mb-3">Engine Prognostic Details</h3>
+                    <dl class="space-y-2 mono text-xs" id="m1-detail-dl">
+                        <div><dt class="text-slate-400">Prediction (RUL)</dt><dd id="m1-pred-val" class="text-white font-bold">N/A</dd></div>
+                        <div><dt class="text-slate-400">Risk Score</dt><dd id="m1-risk-val" class="text-white font-bold">N/A</dd></div>
+                        <div><dt class="text-slate-400">Confidence</dt><dd id="m1-conf-val" class="text-white font-bold">N/A</dd></div>
+                        <div><dt class="text-slate-400">Model Version</dt><dd id="m1-ver-val" class="text-white font-bold">N/A</dd></div>
+                    </dl>
+                </div>
+            </div>
+        </section>
+
+        <section id="panel-m2" class="tab-panel p-4 flex flex-col gap-4" hidden>
+            <div class="grid grid-cols-2 gap-4">
+                <div class="panel p-4">
+                    <h3 class="text-sm uppercase tracking-widest font-semibold text-teal-400 mb-3">Simulated Altitude Profile</h3>
+                    <div class="h-64"><canvas id="m2-altitude-canvas"></canvas></div>
+                </div>
+                <div class="panel p-4">
+                    <h3 class="text-sm uppercase tracking-widest font-semibold text-teal-400 mb-3">Trajectory Surveillance Details</h3>
+                    <dl class="space-y-2 mono text-xs" id="m2-detail-dl">
+                        <div><dt class="text-slate-400">Scenario</dt><dd id="m2-scenario-val" class="text-white font-bold">Normal Corridor</dd></div>
+                        <div><dt class="text-slate-400">Anomaly Status</dt><dd id="m2-anomaly-val" class="text-emerald-400 font-bold">Nominal</dd></div>
+                        <div><dt class="text-slate-400">Risk Score</dt><dd id="m2-risk-val" class="text-white font-bold">N/A</dd></div>
+                    </dl>
+                </div>
+            </div>
+        </section>
+
+        <section id="panel-m3" class="tab-panel p-4 flex flex-col gap-4" hidden>
+            <div class="grid grid-cols-2 gap-4">
+                <div class="panel p-4">
+                    <h3 class="text-sm uppercase tracking-widest font-semibold text-teal-400 mb-3">MAR20 Class Distribution</h3>
+                    <div class="h-64"><canvas id="m3-class-canvas"></canvas></div>
+                </div>
+                <div class="panel p-4">
+                    <h3 class="text-sm uppercase tracking-widest font-semibold text-teal-400 mb-3">Image Recognition Upload / View</h3>
+                    <p class="text-xs text-slate-400 mb-4">Select sample apron views or inspect bounding boxes.</p>
+                    <div class="p-3 bg-black/40 rounded border border-slate-800 mono text-xs text-slate-300" id="m3-detail-info">
+                        Active View: Clear Apron View
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section id="panel-m4" class="tab-panel p-4 flex flex-col gap-4" hidden>
+            <div class="grid grid-cols-2 gap-4">
+                <div class="panel p-4">
+                    <h3 class="text-sm uppercase tracking-widest font-semibold text-blue-400 mb-3">M4 Readiness Parameter Share</h3>
+                    <div class="h-64"><canvas id="m4-parameter-canvas"></canvas></div>
+                </div>
+                <div class="panel p-4">
+                    <h3 class="text-sm uppercase tracking-widest font-semibold text-blue-400 mb-3">Tactics Sliders & Features</h3>
+                    <div id="m4-sliders-detail" class="space-y-2 max-h-60 overflow-y-auto"></div>
+                </div>
+            </div>
+        </section>
+
+        <section id="panel-explain" class="tab-panel p-4 flex flex-col gap-4" hidden>
+            <div class="panel p-4">
+                <h3 class="text-sm uppercase tracking-widest font-semibold text-white mb-3">Ranked Driver Breakdown & Fusion Report</h3>
+                <div class="overflow-x-auto">
+                    <table class="data-table" id="explainability-table">
+                        <thead>
+                            <tr>
+                                <th>Module</th>
+                                <th>Risk Score</th>
+                                <th>Confidence</th>
+                                <th>Weight</th>
+                                <th>Contribution</th>
+                                <th>Primary Reason</th>
+                            </tr>
+                        </thead>
+                        <tbody id="explainability-tbody">
+                            <!-- Populated by JS -->
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+    </div>
+</body>
+</html>

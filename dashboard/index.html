@@ -9,9 +9,15 @@
 <script>window.Chart||document.write('<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"><\/script>')</script>
 </head>
 <body>
+<video id="bgVideo" class="bg-video" autoplay muted loop playsinline preload="auto" aria-hidden="true">
+  <source src="/video.mp4" type="video/mp4">
+  <source src="/aircraft-bg.webm" type="video/webm">
+</video>
+<div class="bg-shade"></div>
 <header class="top">
   <div class="brand"><span class="logo">✈</span><b>AeroNexus</b><span class="mu">Decision support</span></div>
   <div class="top-r">
+    <button class="btn sm" id="bgToggle" aria-pressed="true">Hide video</button>
     <span id="conn" class="pill off"><i></i><span>Connecting…</span></span>
     <span id="clock" class="mu">--:--:-- UTC</span>
   </div>

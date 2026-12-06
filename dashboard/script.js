@@ -345,3 +345,80 @@ function bgInit() {
 
 setInterval(() => { el('clock').textContent = new Date().toISOString().slice(11, 19) + ' UTC'; }, 1000);
 bgInit(); render(); health(); setInterval(health, 8000);
+
+/* ---------- background video MUTE / UNMUTE ---------- */
+function initMuteToggle() {
+  const video = el('bgVideo');
+  const btn = el('muteBtn');
+  if (!video || !btn) return;
+
+  video.volume = 0.4; // Default volume
+
+  function updateButton() {
+    if (video.muted) {
+      btn.textContent = '🔇 Muted';
+      btn.setAttribute('aria-pressed', 'true');
+    } else {
+      btn.textContent = '🔊 Sound On';
+      btn.setAttribute('aria-pressed', 'false');
+    }
+  }
+
+  // Toggle logic on button click
+  btn.onclick = (e) => {
+    e.stopPropagation(); // Prevents the background click from triggering
+    video.muted = !video.muted;
+    if (!video.muted) video.play().catch(() => {});
+    updateButton();
+  };
+
+  // Auto-unmute on the first user click anywhere on the page
+  let hasInteracted = false;
+  document.body.addEventListener('click', () => {
+    if (!hasInteracted && video.muted) {
+      hasInteracted = true;
+      video.muted = false;
+      video.play().catch(() => {});
+      updateButton();
+    }
+  }, { once: true });
+
+  updateButton();
+}
+
+// Call it on load
+document.addEventListener('DOMContentLoaded', initMuteToggle);
+
+/* ---------- background video time cropping ---------- */
+(function() {
+  const video = el('bgVideo');
+  if (!video) return;
+
+  // -------- SET YOUR START AND END TIME (in seconds) --------
+  const VIDEO_START = 0;   // Example: start at 10 seconds
+  const VIDEO_END   = 11;   // Example: end at 35 seconds
+  // ----------------------------------------------------------
+
+  let ready = false;
+
+  // When the video metadata is loaded, jump to start time
+  video.addEventListener('loadedmetadata', () => {
+    video.currentTime = VIDEO_START;
+  });
+
+  // Once the video has actually loaded the data at that point
+  video.addEventListener('loadeddata', () => {
+    if (video.currentTime < VIDEO_START) {
+      video.currentTime = VIDEO_START;
+    }
+    ready = true;
+  });
+
+  // Loop the section
+  video.addEventListener('timeupdate', () => {
+    if (!ready) return;
+    if (video.currentTime >= VIDEO_END || video.currentTime < VIDEO_START) {
+      video.currentTime = VIDEO_START;
+    }
+  });
+})();

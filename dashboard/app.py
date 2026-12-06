@@ -552,7 +552,7 @@ def serve_script():
 
 
 # Only web assets may be served from the dashboard folder (never app.py).
-ALLOWED_STATIC_SUFFIXES = {".html", ".css", ".js", ".map", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff", ".woff2"}
+ALLOWED_STATIC_SUFFIXES = {".html", ".css", ".js", ".map", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff", ".woff2", ".mp4", ".webm"}
 
 
 class DashboardStaticFiles(StaticFiles):

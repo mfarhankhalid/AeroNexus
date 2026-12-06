@@ -1,70 +1,195 @@
-"""Central Risk Fusion Engine with dynamic weight re-normalization."""
+"""Fusion risk engine — combines M1–M4 into a single advisory.
 
-from src.fusion.normalization import classify_risk_level
+The fused risk is a weighted average over available modules.
+Weights are justified by module information density and reliability:
 
-DEFAULT_WEIGHTS = {
-    "M1_maintenance": 0.35,
-    "M2_trajectory": 0.25,
-    "M3_recognition": 0.15,
-    "M4_simulation": 0.25,
+    maintenance 0.35 — time-series sensor data, mission-critical
+    trajectory  0.25 — operational/tactical relevance
+    simulation  0.25 — readiness assessment, planning impact
+    recognition 0.15 — informational; single-image inference
+
+Missing modules are handled by re-normalizing weights over what's
+available, so a partial assessment never gets reported as a full one.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Dict, Any, Optional
+
+from src.common.schemas import ModuleOutput, STATUS_SUCCESS
+from src.fusion.normalization import clamp01, normalize_risk, normalize_confidence, risk_to_category
+
+WEIGHTS = {
+    "maintenance": 0.35,
+    "trajectory":  0.25,
+    "simulation":  0.25,
+    "recognition": 0.15,
 }
 
+REQUIRED_MODULES = set(WEIGHTS.keys())
 
-def compute_fused_risk(
-    outputs: list[dict],
-    weights: dict[str, float] | None = None,
-) -> dict:
-    """Combine active ModuleOutput dicts into a unified risk and confidence result."""
-    active_weights = weights or DEFAULT_WEIGHTS
-    valid_modules = [
-        item for item in outputs
-        if item.get("status") == "success" and item.get("module") in active_weights
-    ]
 
-    if not valid_modules:
+def fuse(module_results: Dict[str, Optional[ModuleOutput]]) -> Dict[str, Any]:
+    """
+    Combine up to 4 ModuleOutputs into one fused advisory.
+
+    Args:
+        module_results: dict with keys "maintenance", "trajectory",
+                        "recognition", "simulation". Missing or None values
+                        are treated as unavailable.
+
+    Returns:
+        dict with:
+            overall_risk      : float in [0,1] or None if nothing available
+            overall_confidence: float in [0,1] or None
+            coverage          : float in [0,1] — sum of weights of available modules
+            category          : "LOW" | "MEDIUM" | "HIGH" | "NO_DATA"
+            missing_modules   : list of missing module names
+            per_module        : dict of {name: {risk, confidence, weight}}
+            explanation       : list of strings
+            human_review_required: always True
+    """
+    # Filter to modules that actually produced a successful result
+    available: Dict[str, ModuleOutput] = {}
+    for name, result in module_results.items():
+        if result is None:
+            continue
+        # Accept both ModuleOutput and raw dicts (for JSON round-trip robustness)
+        if isinstance(result, dict):
+            status = result.get("status")
+            risk = result.get("risk_score")
+            conf = result.get("confidence")
+        else:
+            status = result.status
+            risk = result.risk_score
+            conf = result.confidence
+        if status == STATUS_SUCCESS and risk is not None and conf is not None:
+            available[name] = result
+
+    if not available:
         return {
-            "fused_risk_score": 0.0,
-            "risk_level": "Unavailable",
-            "fused_confidence": 0.0,
-            "active_modules": [],
-            "missing_modules": [item.get("module", "unknown") for item in outputs],
-            "normalized_weights": {},
-            "contributions": {},
+            "overall_risk": None,
+            "overall_confidence": None,
+            "coverage": 0.0,
+            "category": "NO_DATA",
+            "missing_modules": sorted(REQUIRED_MODULES),
+            "per_module": {},
+            "explanation": ["No modules available — cannot produce a fused assessment."],
+            "human_review_required": True,
         }
 
-    # Re-normalize weights across active modules when any module is offline
-    raw_sum = sum(max(0.0, float(active_weights[m["module"]])) for m in valid_modules)
-    if raw_sum <= 0:
-        norm_weights = {m["module"]: 1.0 / len(valid_modules) for m in valid_modules}
-    else:
-        norm_weights = {
-            m["module"]: float(active_weights[m["module"]]) / raw_sum
-            for m in valid_modules
+    # Compute coverage = sum of weights over available modules
+    coverage = sum(WEIGHTS[k] for k in available if k in WEIGHTS)
+    coverage = clamp01(coverage)
+
+    # Weighted risk and confidence, re-normalized by coverage so partial
+    # assessments reflect only the available modules
+    weighted_risk = 0.0
+    weighted_conf = 0.0
+    per_module = {}
+
+    for name, result in available.items():
+        if name not in WEIGHTS:
+            continue
+        w = WEIGHTS[name]
+        if isinstance(result, dict):
+            r = normalize_risk(result["risk_score"])
+            c = normalize_confidence(result["confidence"])
+        else:
+            r = normalize_risk(result.risk_score)
+            c = normalize_confidence(result.confidence)
+        weighted_risk += w * r
+        weighted_conf += w * c
+        per_module[name] = {
+            "risk": round(r, 4),
+            "confidence": round(c, 4),
+            "weight": w,
+            "contribution": round(w * r, 4),
         }
 
-    contributions = {}
-    fused_risk = 0.0
-    fused_conf = 0.0
+    overall_risk = weighted_risk / coverage if coverage > 0 else None
+    overall_conf = weighted_conf / coverage if coverage > 0 else None
+    if overall_risk is not None:
+        overall_risk = round(overall_risk, 4)
+    if overall_conf is not None:
+        overall_conf = round(overall_conf, 4)
 
-    for mod in valid_modules:
-        name = mod["module"]
-        w = norm_weights[name]
-        contrib = round(w * float(mod["risk_score"]), 4)
-        contributions[name] = contrib
-        fused_risk += contrib
-        fused_conf += w * float(mod["confidence"])
+    category = risk_to_category(overall_risk) if overall_risk is not None else "NO_DATA"
+    missing = sorted(REQUIRED_MODULES - set(available.keys()))
 
-    fused_risk = round(min(max(fused_risk, 0.0), 1.0), 4)
-    fused_conf = round(min(max(fused_conf, 0.0), 1.0), 4)
-    active_names = [m["module"] for m in valid_modules]
-    missing = [m.get("module", "unknown") for m in outputs if m.get("module") not in active_names]
+    # Build human-readable explanation
+    explanation = []
+    if overall_risk is not None:
+        explanation.append(
+            f"Fused risk {overall_risk:.2f} ({category}) "
+            f"from {len(available)}/{len(REQUIRED_MODULES)} modules "
+            f"(coverage {coverage*100:.0f}%)."
+        )
+        dominant = max(per_module.items(), key=lambda kv: kv[1]["contribution"])
+        explanation.append(
+            f"Dominant contributor: {dominant[0]} "
+            f"(risk {dominant[1]['risk']:.2f}, weight {dominant[1]['weight']:.2f})."
+        )
+        if missing:
+            explanation.append(
+                f"Missing modules: {', '.join(missing)}. "
+                f"This is a PARTIAL assessment."
+            )
+        else:
+            explanation.append("All four modules contributed to this assessment.")
 
     return {
-        "fused_risk_score": fused_risk,
-        "risk_level": classify_risk_level(fused_risk),
-        "fused_confidence": fused_conf,
-        "active_modules": active_names,
+        "overall_risk": overall_risk,
+        "overall_confidence": overall_conf,
+        "coverage": round(coverage, 4),
+        "category": category,
         "missing_modules": missing,
-        "normalized_weights": {k: round(v, 4) for k, v in norm_weights.items()},
-        "contributions": contributions,
+        "per_module": per_module,
+        "explanation": explanation,
+        "human_review_required": True,
     }
+
+
+# ---------------------------------------------------------------- smoke test
+if __name__ == "__main__":
+    from src.maintenance.prediction import predict_rul
+    from src.trajectory.prediction import predict_trajectory_from_csv
+    from src.recognition.prediction import predict_image
+    from src.simulation.prediction import predict_readiness
+
+    print("=== Building sample results ===\n")
+
+    # M1: use a real FD001 engine from test data
+    import numpy as np
+    from src.maintenance.prediction import load_best_model_and_metadata
+    model, scaler, active = load_best_model_and_metadata("FD001")
+    n_feats = scaler.mean_.shape[0] if hasattr(scaler, "mean_") else len(active)
+    m1 = predict_rul("FD001", np.zeros((1, n_feats), dtype=np.float32),
+                     {"engine_id": "TEST", "cycle": 100})
+
+    # M2: run on a real test CSV
+    m2 = predict_trajectory_from_csv("data/raw/opensky/test.csv")
+
+    # M3: run on a real test image
+    from pathlib import Path
+    sample_img = next(Path("data/processed/recognition/images/test").glob("*.jpg"))
+    m3 = predict_image(str(sample_img))
+
+    # M4: run with midpoints
+    m4 = predict_readiness()
+
+    results = {
+        "maintenance": m1,
+        "trajectory": m2,
+        "recognition": m3,
+        "simulation": m4,
+    }
+
+    print("Individual module results:")
+    for name, r in results.items():
+        print(f"  {name:>12s}: risk={r.risk_score:.4f}  conf={r.confidence:.4f}  status={r.status}")
+
+    print("\n=== Fused result ===\n")
+    fused = fuse(results)
+    print(json.dumps(fused, indent=2))

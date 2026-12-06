@@ -56,6 +56,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.fusion.normalization import get_m1_output, get_m2_output, get_m3_output, get_m4_output  # noqa: E402
 from src.fusion.explainability import build_fusion_report  # noqa: E402
 from src.simulation.generator import FEATURE_COLUMNS, FEATURE_RANGES  # noqa: E402
+from src.maintenance.preprocessing import load_cmapss_raw  # noqa: E402
 
 # Optional helper. It is only used to tell the browser where the risk-tier
 # boundaries are, so module badges use the same tiers as the fusion step.
@@ -312,8 +313,10 @@ class PredictRequest(BaseModel):
 
     subset: str = "FD001"
     engine_id: int = 1
+    split: str = "test"
     traj_scenario: str = "Normal Corridor"
-    recog_view: str = "Clear Apron View"
+    recog_view: str = "Clear Apron View"  # no longer used: M3 now analyses an image file
+    recog_image: Optional[str] = None  # id returned by POST /api/scan/image or /api/scan; None = M3's default sample image
     m4_inputs: Dict[str, Any] = {}
     enabled: EnabledModules = EnabledModules()
 
@@ -363,6 +366,18 @@ def validate_prediction_request(request: PredictRequest) -> Dict[str, float]:
     validate_choice("traj_scenario", request.traj_scenario, ALLOWED_TRAJECTORY_SCENARIOS)
     validate_choice("recog_view", request.recog_view, ALLOWED_RECOGNITION_VIEWS)
     return validate_m4_inputs(request.m4_inputs, must_be_complete=request.enabled.m4)
+
+
+def resolve_recog_image(image_id: str) -> str:
+    """Turn an upload id into a file path. The scanner module owns the upload folder."""
+    try:
+        try:
+            from .scan_api import uploaded_image_path
+        except ImportError:
+            from scan_api import uploaded_image_path
+    except Exception:
+        reject("Image upload is not available. Install python-multipart and restart the backend.")
+    return uploaded_image_path(image_id)
 
 
 # ---------------------------------------------------------------------------
@@ -417,6 +432,53 @@ def get_dashboard_config():
     }
 
 
+@app.get("/api/dataset")
+def get_dataset_info(subset: str = "FD001", split: str = "test", engine_id: int = 1):
+    """
+    Return dataset summary and engine sensor degradation trajectory.
+    """
+    if subset not in ALLOWED_SUBSETS:
+        reject(f"subset must be one of: {', '.join(ALLOWED_SUBSETS)}")
+    if split not in ["train", "test"]:
+        reject("split must be either 'train' or 'test'")
+
+    try:
+        train_df, test_df, _ = load_cmapss_raw(dataset_name=subset)
+        df = train_df if split == "train" else test_df
+
+        total_engines = int(df["engine_id"].nunique())
+        total_rows = len(df)
+
+        # Filter for the selected engine
+        engine_df = df[df["engine_id"] == engine_id]
+        if engine_df.empty:
+            reject(f"engine_id {engine_id} not found in {subset} {split} set.")
+
+        # Top degrading sensors
+        sensors = ["sensor_2", "sensor_3", "sensor_4", "sensor_7", "sensor_11", "sensor_12", "sensor_15"]
+        available_sensors = [s for s in sensors if s in engine_df.columns]
+
+        trajectory = []
+        for _, row in engine_df.iterrows():
+            point = {"cycle": int(row["cycle"])}
+            for s in available_sensors:
+                point[s] = float(row[s])
+            trajectory.append(point)
+
+        return {
+            "subset": subset,
+            "split": split,
+            "engine_id": engine_id,
+            "total_engines": total_engines,
+            "total_rows": total_rows,
+            "engine_rows": len(engine_df),
+            "trajectory": trajectory
+        }
+    except Exception as exc:
+        logger.exception("Failed to load dataset info.")
+        raise HTTPException(status_code=500, detail=f"Failed to load dataset: {str(exc)}")
+
+
 @app.post("/api/predict")
 def predict(request: PredictRequest):
     """
@@ -428,13 +490,13 @@ def predict(request: PredictRequest):
     enabled = {"m1": request.enabled.m1, "m2": request.enabled.m2, "m3": request.enabled.m3, "m4": request.enabled.m4}
     disabled_reason = "Module disabled by user."
 
-    # engine_id is 1..100 in the browser, but the model wants an index 0..99.
-    engine_index = request.engine_id - 1
+    # M3 analyses an image the person uploaded earlier (by id), or its own default sample image.
+    recog_image_path = resolve_recog_image(request.recog_image) if (enabled["m3"] and request.recog_image) else None
 
     module_calls = {
-        "m1": lambda: get_m1_output(subset=request.subset, engine_index=engine_index),
+        "m1": lambda: get_m1_output(dataset_name=request.subset, engine_id=str(request.engine_id), split=request.split),
         "m2": lambda: get_m2_output(scenario=request.traj_scenario),
-        "m3": lambda: get_m3_output(sample_view=request.recog_view),
+        "m3": lambda: get_m3_output(image_path=recog_image_path),
         "m4": lambda: get_m4_output(m4_inputs),
     }
 
@@ -452,6 +514,17 @@ def predict(request: PredictRequest):
         raise HTTPException(status_code=500, detail="The fusion report could not be generated. Details are in the server log.")
 
     return JSONResponse(content=make_json_safe({"modules": module_outputs, "fusion": fusion_report}))
+
+
+# --- Aircraft scanner (image / video upload). Optional: the dashboard still runs without it ---
+try:
+    try:
+        from .scan_api import router as scan_router
+    except ImportError:
+        from scan_api import router as scan_router  # started from inside the dashboard folder
+    app.include_router(scan_router)
+except Exception:
+    logger.exception("Aircraft scanner API not loaded (pip install python-multipart ultralytics). The rest of the dashboard works.")
 
 
 # --- Static files: the dashboard page, its CSS and its JavaScript -----------

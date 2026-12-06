@@ -79,6 +79,15 @@ details{margin-top:12px}summary{cursor:pointer;color:var(--mu)}pre{margin-top:8p
 .toast{max-width:380px;padding:10px 14px;border-radius:6px;background:var(--panel2);border:1px solid var(--line);border-left:3px solid var(--cy)}
 .toast.err{border-left-color:var(--bad)}.toast.ok{border-left-color:var(--ok)}
 
+/* background video */
+.bg-video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;z-index:-2}
+.bg-shade{display:none;position:fixed;inset:0;z-index:-1;background:rgba(7,11,20,.5)}
+.top-r .btn.sm{margin-top:0}
+body.has-bg .bg-shade{display:block}
+body.has-bg .top,body.has-bg .side{background:rgba(8,13,24,.7);backdrop-filter:blur(8px)}
+body.has-bg .panel,body.has-bg .kpi{background:rgba(12,20,36,.64);backdrop-filter:blur(8px)}
+body.has-bg .kpi:hover{background:rgba(19,30,51,.78)}
+
 @media(max-width:1150px){.kpis{grid-template-columns:repeat(2,1fr)}.row2,.row3{grid-template-columns:1fr}}
 @media(max-width:800px){.shell{display:block;height:auto}.side{border-right:0;border-bottom:1px solid var(--line)}.main{overflow:visible}.sliders,.grid2,.frames{grid-template-columns:1fr}}
 @media(prefers-reduced-motion:reduce){.prev.busy::after{animation:none;top:50%}.kpis{transition:none}}

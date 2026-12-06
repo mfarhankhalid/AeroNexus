@@ -319,5 +319,29 @@ el('runBtn').onclick = run;
 el('scanOpen').onclick = () => openModal('scan');
 document.querySelectorAll('[data-en]').forEach(c => c.onchange = () => { S.enabled[c.dataset.en] = c.checked; chrome(); });
 
+/* ---------- background video (file: aircraft-bg.mp4 or .webm in the dashboard folder) ---------- */
+const BG = { on: true, ok: false };
+function bgApply() {
+  const v = el('bgVideo'), b = el('bgToggle');
+  if (b.disabled) return;
+  v.classList.toggle('hidden', !BG.on);
+  document.body.classList.toggle('has-bg', BG.on && BG.ok);
+  if (BG.on) v.play().catch(() => { /* needs a loaded file */ }); else v.pause();
+  b.textContent = BG.on ? 'Hide video' : 'Show video'; b.setAttribute('aria-pressed', String(BG.on));
+}
+function bgInit() {
+  let saved = null; try { saved = localStorage.getItem('aeronexus.bg'); } catch { /* storage blocked */ }
+  BG.on = saved ? saved === 'on' : !matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const v = el('bgVideo'), srcs = v.querySelectorAll('source');
+  v.addEventListener('loadeddata', () => { BG.ok = true; bgApply(); });
+  srcs[srcs.length - 1].addEventListener('error', () => {  // every source failed
+    BG.ok = false; const b = el('bgToggle'); b.disabled = true; b.textContent = 'No video file';
+    b.title = 'Save a clip as aircraft-bg.mp4 in the dashboard folder'; document.body.classList.remove('has-bg');
+    toast('Background video not found. Save a clip as aircraft-bg.mp4 in the dashboard folder.');
+  });
+  el('bgToggle').onclick = () => { BG.on = !BG.on; try { localStorage.setItem('aeronexus.bg', BG.on ? 'on' : 'off'); } catch { /* storage blocked */ } bgApply(); };
+  bgApply();
+}
+
 setInterval(() => { el('clock').textContent = new Date().toISOString().slice(11, 19) + ' UTC'; }, 1000);
-render(); health(); setInterval(health, 8000);
+bgInit(); render(); health(); setInterval(health, 8000);

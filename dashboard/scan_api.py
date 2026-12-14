@@ -1,22 +1,11 @@
 """
 AeroNexus aircraft scanner API  (dashboard/scan_api.py)
-
-Adds two routes to the dashboard backend:
-    GET  /api/scan/status   is a YOLO detector available?
-    POST /api/scan          upload an image or a video, get aircraft detections back
-
-Needs:   pip install python-multipart ultralytics opencv-python
-Weights: set AERONEXUS_YOLO_WEIGHTS to your trained .pt file (a path, or a name such as
-         yolov8n.pt), or put a .pt whose path contains "yolo", "aircraft", "recog",
-         "m3" or "detect" in the project root or under outputs/, models/, weights/ or runs/.
-Optional: AERONEXUS_YOLO_CONF sets the confidence threshold (default 0.25).
-
-Nothing here invents detections: with no model the API answers 503 with the reason.
 """
 
 import base64
 import importlib.util
 import logging
+import math
 import os
 import re
 import tempfile
@@ -35,48 +24,64 @@ router = APIRouter(prefix="/api/scan", tags=["scanner"])
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MAX_IMAGE_MB, MAX_VIDEO_MB = 15, 100
-MAX_VIDEO_SAMPLES = 24  # frames analysed per video, spread evenly
-MAX_KEYFRAMES = 6  # annotated frames returned to the browser
+MAX_VIDEO_SAMPLES = 24
+MAX_KEYFRAMES = 6
 OUTPUT_WIDTH = 1280
-BOX_COLOR = (238, 211, 34)  # BGR, a sky cyan
-CONFIDENCE = float(os.getenv("AERONEXUS_YOLO_CONF", "0.25"))
-AIRCRAFT_WORDS = ("aircraft", "airplane", "plane", "jet", "helicopter", "airliner")
+
+BOX_COLOR_FRIENDLY = (238, 211, 34)  # sky cyan
+BOX_COLOR_FOREIGN = (94, 63, 244)    # crimson red
+BOX_COLOR_DANGER = (11, 158, 245)    # amber warning
+
+# 0.12 ensures webcam-to-screen and distant aircraft are reliably recognized
+CONFIDENCE = float(os.getenv("AERONEXUS_YOLO_CONF", "0.12"))
+MIN_BOX_AREA_RATIO = 0.0005
+MAX_BOX_AREA_RATIO = 0.92
+
+FOREIGN_WORDS = tuple(
+    w.strip().lower()
+    for w in os.getenv("AERONEXUS_FOREIGN_CLASSES", "foreign,enemy,hostile,unknown,intruder,unidentified").split(",")
+    if w.strip()
+)
+DANGER_WORDS = tuple(
+    w.strip().lower()
+    for w in os.getenv("AERONEXUS_DANGER_CLASSES", "danger,distress,emergency,mayday,damaged,smoke,fire,crash").split(",")
+    if w.strip()
+)
+
 WEIGHT_DIRS = ("outputs", "models", "weights", "runs", "dashboard")
-WEIGHT_HINT = re.compile(r"yolo|aircraft|recog|m3|detect", re.I)
+WEIGHT_HINT = re.compile(r"yolo|aircraft|detect|best", re.I)
+EXCLUDE_HINT = re.compile(r"cls|classif|m3_recog", re.I)
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 VIDEO_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 
-UPLOAD_DIR = Path(tempfile.gettempdir()) / "aeronexus_uploads"  # images kept for M3, deleted after an hour
+UPLOAD_DIR = Path(tempfile.gettempdir()) / "aeronexus_uploads"
 UPLOAD_ID = re.compile(r"^[0-9a-f]{32}\.(jpg|jpeg|png|bmp|webp)$")
 
 _model = None
 _model_name = "YOLO"
 _load_lock = threading.Lock()
-_infer_lock = threading.Lock()  # one inference at a time, like PREDICT_LOCK in app.py
+_infer_lock = threading.Lock()
 
 
-# ---------------------------------------------------------------------------
-# Model loading
-# ---------------------------------------------------------------------------
 def find_weights() -> Optional[str]:
     spec = os.getenv("AERONEXUS_YOLO_WEIGHTS")
     if spec:
         return spec
-    found: List[Path] = [p for p in PROJECT_ROOT.glob("*.pt") if WEIGHT_HINT.search(p.name)]  # e.g. yolov8n.pt next to main.py
+    found: List[Path] = [
+        p for p in PROJECT_ROOT.glob("*.pt")
+        if WEIGHT_HINT.search(p.name) and not EXCLUDE_HINT.search(p.name)
+    ]
     for folder in WEIGHT_DIRS:
         base = PROJECT_ROOT / folder
         if base.is_dir():
-            found += [p for p in base.rglob("*.pt") if WEIGHT_HINT.search(str(p.relative_to(PROJECT_ROOT)))]
+            found += [
+                p for p in base.rglob("*.pt")
+                if WEIGHT_HINT.search(str(p.relative_to(PROJECT_ROOT))) and not EXCLUDE_HINT.search(p.name)
+            ]
     if not found:
-        return None
-    found.sort(key=lambda p: (p.parent == PROJECT_ROOT, p.name != "best.pt", -p.stat().st_mtime))  # your trained model beats a root-level generic one
+        return "yolov8n.pt"
+    found.sort(key=lambda p: (p.parent == PROJECT_ROOT, p.name != "best.pt", -p.stat().st_mtime))
     return str(found[0])
-
-
-NO_DETECTOR_HELP = (
-    "No YOLO weights found. Set AERONEXUS_YOLO_WEIGHTS to your trained aircraft model (.pt), "
-    "or place it under outputs/models/."
-)
 
 
 def get_model():
@@ -87,48 +92,151 @@ def get_model():
         if importlib.util.find_spec("ultralytics") is None:
             raise HTTPException(status_code=503, detail="The 'ultralytics' package is not installed. Run: pip install ultralytics")
         spec = find_weights()
-        if not spec:
-            raise HTTPException(status_code=503, detail=NO_DETECTOR_HELP)
         try:
             from ultralytics import YOLO
 
-            _model = YOLO(spec)
+            candidate = YOLO(spec)
+            if getattr(candidate, "task", "detect") != "detect":
+                logger.warning("Loaded model %s has task=%s; falling back to yolov8n.pt", spec, candidate.task)
+                candidate = YOLO("yolov8n.pt")
+                spec = "yolov8n.pt"
+
+            _model = candidate
             _model_name = Path(spec).name
-            logger.info("Aircraft scanner loaded %s", spec)
-        except Exception:
+            logger.info("Aircraft scanner loaded %s (task=%s, conf=%.2f)", spec, getattr(_model, "task", "detect"), CONFIDENCE)
+        except Exception as exc:
             logger.exception("YOLO weights could not be loaded: %s", spec)
-            raise HTTPException(status_code=503, detail="The YOLO weights '%s' could not be loaded. Details are in the server log." % spec)
+            raise HTTPException(status_code=503, detail=f"YOLO weights '{spec}' failed to load: {exc}")
         return _model
 
 
 def aircraft_class_ids(model) -> Optional[List[int]]:
-    """Generic models (COCO) have an 'airplane' class: keep only that. Custom models keep every class."""
-    ids = [int(i) for i, name in model.names.items() if any(w in str(name).lower() for w in AIRCRAFT_WORDS)]
-    return ids or None
+    names = getattr(model, "names", {}) or {}
+    # For standard 80-class COCO models, filter strictly to class 4 ('airplane')
+    if len(names) >= 70 and str(names.get(4, "")).lower() == "airplane":
+        return [4]
+    # For custom-trained aircraft models, allow all classes in the model
+    return None
+
+
+def classify_detection(label: str, confidence: float, box: List[float], frame_w: int, frame_h: int) -> Dict[str, Any]:
+    low = label.lower()
+    is_foreign = any(w in low for w in FOREIGN_WORDS)
+    in_danger = any(w in low for w in DANGER_WORDS)
+    danger_reason = "Distress / damage signature detected" if in_danger else None
+
+    return {
+        "is_foreign": is_foreign,
+        "in_danger": in_danger,
+        "danger_reason": danger_reason,
+    }
+
+
+def evaluate_frame_threat(detections: List[Dict[str, Any]], frame_w: int, frame_h: int) -> Dict[str, Any]:
+    if not detections:
+        return {
+            "foreign_detected": False,
+            "aircraft_in_danger": False,
+            "reason": None,
+        }
+
+    foreign_list = [d for d in detections if d.get("is_foreign")]
+    diag = math.hypot(frame_w, frame_h) or 1.0
+
+    # Flag collision danger only when two aircraft nearly touch (< 8% of frame diagonal)
+    for i in range(len(detections)):
+        for j in range(i + 1, len(detections)):
+            if detections[i]["confidence"] < 0.30 or detections[j]["confidence"] < 0.30:
+                continue
+            b1, b2 = detections[i]["box"], detections[j]["box"]
+            c1 = ((b1[0] + b1[2]) / 2.0, (b1[1] + b1[3]) / 2.0)
+            c2 = ((b2[0] + b2[2]) / 2.0, (b2[1] + b2[3]) / 2.0)
+            dist_ratio = math.hypot(c1[0] - c2[0], c1[1] - c2[1]) / diag
+            if dist_ratio < 0.08:
+                for d in (detections[i], detections[j]):
+                    if not d.get("is_foreign"):
+                        d["in_danger"] = True
+                        d["danger_reason"] = "Imminent mid-air collision proximity detected"
+
+    danger_list = [d for d in detections if d.get("in_danger")]
+    reasons = []
+    if foreign_list:
+        reasons.append(f"{len(foreign_list)} foreign aircraft detected")
+    if danger_list:
+        reasons.append(danger_list[0].get("danger_reason") or "Aircraft in danger")
+
+    return {
+        "foreign_detected": len(foreign_list) > 0,
+        "aircraft_in_danger": len(danger_list) > 0,
+        "reason": " | ".join(reasons) if reasons else None,
+    }
 
 
 def detect(model, frame) -> List[Dict[str, Any]]:
+    if frame is None:
+        return []
+
+    h, w = frame.shape[:2]
+    frame_area = float(h * w)
+
     with _infer_lock:
-        result = model.predict(frame, conf=CONFIDENCE, classes=aircraft_class_ids(model), verbose=False)[0]
+        result = model.predict(
+            frame,
+            conf=CONFIDENCE,
+            iou=0.45,
+            classes=aircraft_class_ids(model),
+            verbose=False,
+        )[0]
+
+    if result.boxes is None or len(result.boxes) == 0:
+        return []
+
     found = []
     for box in result.boxes:
         x1, y1, x2, y2 = [round(float(v), 1) for v in box.xyxy[0].tolist()]
-        found.append({"label": str(model.names[int(box.cls[0])]), "confidence": round(float(box.conf[0]), 4), "box": [x1, y1, x2, y2]})
-    return sorted(found, key=lambda d: -d["confidence"])
+        box_area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+        area_ratio = (box_area / frame_area) if frame_area > 0 else 0.0
+        if area_ratio < MIN_BOX_AREA_RATIO or area_ratio > MAX_BOX_AREA_RATIO:
+            continue
+
+        conf = round(float(box.conf[0]), 4)
+        label = str(model.names[int(box.cls[0])])
+        flags = classify_detection(label, conf, [x1, y1, x2, y2], w, h)
+        found.append({
+            "label": label,
+            "confidence": conf,
+            "box": [x1, y1, x2, y2],
+            "is_foreign": flags["is_foreign"],
+            "in_danger": flags["in_danger"],
+            "danger_reason": flags["danger_reason"],
+        })
+
+    found.sort(key=lambda d: -d["confidence"])
+    evaluate_frame_threat(found, w, h)
+    return found
 
 
 def annotate(frame, detections) -> str:
-    """Draw the boxes on a downsized copy and return it as a JPEG data URL."""
     h, w = frame.shape[:2]
     scale = min(1.0, OUTPUT_WIDTH / w)
     img = cv2.resize(frame, (int(w * scale), int(h * scale))) if scale < 1 else frame.copy()
     for d in detections:
         x1, y1, x2, y2 = [int(v * scale) for v in d["box"]]
-        cv2.rectangle(img, (x1, y1), (x2, y2), BOX_COLOR, 2)
-        text = "%s %.0f%%" % (d["label"], d["confidence"] * 100)
+        if d.get("is_foreign"):
+            color = BOX_COLOR_FOREIGN
+            tag = "FOREIGN: "
+        elif d.get("in_danger"):
+            color = BOX_COLOR_DANGER
+            tag = "DANGER: "
+        else:
+            color = BOX_COLOR_FRIENDLY
+            tag = ""
+
+        cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+        text = "%s%s %.0f%%" % (tag, d["label"], d["confidence"] * 100)
         (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
         top = max(y1 - th - 8, 0)
-        cv2.rectangle(img, (x1, top), (x1 + tw + 8, top + th + 8), BOX_COLOR, -1)
+        cv2.rectangle(img, (x1, top), (x1 + tw + 8, top + th + 8), color, -1)
         cv2.putText(img, text, (x1 + 4, top + th + 2), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (20, 20, 4), 1, cv2.LINE_AA)
     ok, buffer = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
     if not ok:
@@ -136,9 +244,6 @@ def annotate(frame, detections) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buffer).decode("ascii")
 
 
-# ---------------------------------------------------------------------------
-# Upload handling
-# ---------------------------------------------------------------------------
 def file_kind(upload: UploadFile) -> str:
     content_type = (upload.content_type or "").lower()
     suffix = Path(upload.filename or "").suffix.lower()
@@ -164,7 +269,6 @@ def read_image(upload: UploadFile):
 
 
 def store_image(data: bytes, filename: Optional[str]) -> str:
-    """Keep an uploaded image so POST /api/predict can hand its path to the M3 module."""
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     for old in UPLOAD_DIR.glob("*"):
         try:
@@ -191,6 +295,7 @@ def scan_image(model, upload: UploadFile) -> Dict[str, Any]:
     data, frame = read_image(upload)
     found = detect(model, frame)
     height, width = frame.shape[:2]
+    threat = evaluate_frame_threat(found, width, height)
     return {
         "kind": "image",
         "image_id": store_image(data, upload.filename),
@@ -199,6 +304,7 @@ def scan_image(model, upload: UploadFile) -> Dict[str, Any]:
         "count": len(found),
         "max_confidence": max((d["confidence"] for d in found), default=None),
         "detections": found,
+        "threat_alert": threat,
         "annotated": annotate(frame, found),
     }
 
@@ -228,6 +334,10 @@ def scan_video(model, upload: UploadFile) -> Dict[str, Any]:
     cap = None
     timeline: List[Dict[str, Any]] = []
     candidates: List[tuple] = []
+    any_foreign = False
+    any_danger = False
+    threat_reasons: List[str] = []
+
     try:
         cap = cv2.VideoCapture(path)
         if not cap.isOpened():
@@ -241,12 +351,21 @@ def scan_video(model, upload: UploadFile) -> Dict[str, Any]:
             ok, frame = cap.read()
             if not ok:
                 continue
+            h, w = frame.shape[:2]
             found = detect(model, frame)
+            threat = evaluate_frame_threat(found, w, h)
+            if threat["foreign_detected"]:
+                any_foreign = True
+            if threat["aircraft_in_danger"]:
+                any_danger = True
+            if threat["reason"] and threat["reason"] not in threat_reasons:
+                threat_reasons.append(threat["reason"])
+
             top = max((d["confidence"] for d in found), default=None)
             seconds = round(index / fps, 2) if fps > 0 else None
             timeline.append({"frame": index, "time_s": seconds, "count": len(found), "max_confidence": top})
             if found:
-                candidates.append((len(found), top, index, seconds, annotate(frame, found)))
+                candidates.append((len(found), top, index, seconds, annotate(frame, found), found))
     finally:
         if cap is not None:
             cap.release()
@@ -266,27 +385,41 @@ def scan_video(model, upload: UploadFile) -> Dict[str, Any]:
         "frames_with_aircraft": len(candidates),
         "peak_count": max(t["count"] for t in timeline),
         "max_confidence": max((t["max_confidence"] for t in timeline if t["max_confidence"] is not None), default=None),
+        "threat_alert": {
+            "foreign_detected": any_foreign,
+            "aircraft_in_danger": any_danger,
+            "reason": " | ".join(threat_reasons) if threat_reasons else None,
+        },
         "timeline": timeline,
-        "keyframes": [{"frame": c[2], "time_s": c[3], "count": c[0], "image": c[4]} for c in best],
+        "keyframes": [
+            {
+                "frame": c[2],
+                "time_s": c[3],
+                "count": c[0],
+                "image": c[4],
+                "detections": c[5],
+            }
+            for c in best
+        ],
     }
 
 
-# ---------------------------------------------------------------------------
-# Routes
-# ---------------------------------------------------------------------------
 @router.get("/status")
 def scan_status():
     if importlib.util.find_spec("ultralytics") is None:
         return {"available": False, "reason": "The 'ultralytics' package is not installed. Run: pip install ultralytics"}
     spec = find_weights()
-    if not spec:
-        return {"available": False, "reason": NO_DETECTOR_HELP}
-    return {"available": True, "model": Path(spec).name, "max_image_mb": MAX_IMAGE_MB, "max_video_mb": MAX_VIDEO_MB}
+    return {
+        "available": True,
+        "model": Path(spec).name if spec else "yolov8n.pt",
+        "confidence_threshold": CONFIDENCE,
+        "max_image_mb": MAX_IMAGE_MB,
+        "max_video_mb": MAX_VIDEO_MB,
+    }
 
 
 @router.post("/image")
 def upload_image(file: UploadFile = File(...)):
-    """Store an image for the M3 module without running the YOLO scanner."""
     if file_kind(file) != "image":
         raise HTTPException(status_code=415, detail="M3 needs an image file (JPG, PNG, WebP).")
     data, frame = read_image(file)
@@ -295,9 +428,8 @@ def upload_image(file: UploadFile = File(...)):
 
 @router.post("")
 def scan(file: UploadFile = File(...)):
-    """A normal 'def' so FastAPI runs the slow detection in a worker thread."""
     kind = file_kind(file)
-    model = get_model()  # fails fast with 503 before any heavy work
+    model = get_model()
     started = time.perf_counter()
     result = scan_image(model, file) if kind == "image" else scan_video(model, file)
     result["model"] = _model_name

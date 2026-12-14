@@ -142,3 +142,6 @@ Academic proof of concept using open and synthetic datasets. Results are advisor
 ## Project Scope
 
 Academic proof of concept using open and synthetic datasets. Results are advisory and require human review.
+
+Running Command:
+python -m uvicorn dashboard.app:app --reload

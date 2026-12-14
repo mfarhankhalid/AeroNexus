@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -32,8 +33,7 @@ BOX_COLOR_FRIENDLY = (238, 211, 34)  # sky cyan
 BOX_COLOR_FOREIGN = (94, 63, 244)    # crimson red
 BOX_COLOR_DANGER = (11, 158, 245)    # amber warning
 
-# 0.12 ensures webcam-to-screen and distant aircraft are reliably recognized
-CONFIDENCE = float(os.getenv("AERONEXUS_YOLO_CONF", "0.12"))
+CONFIDENCE = float(os.getenv("AERONEXUS_YOLO_CONF", "0.14"))
 MIN_BOX_AREA_RATIO = 0.0005
 MAX_BOX_AREA_RATIO = 0.92
 
@@ -61,6 +61,7 @@ _model = None
 _model_name = "YOLO"
 _load_lock = threading.Lock()
 _infer_lock = threading.Lock()
+_track_history: deque = deque(maxlen=6)
 
 
 def find_weights() -> Optional[str]:
@@ -112,18 +113,90 @@ def get_model():
 
 def aircraft_class_ids(model) -> Optional[List[int]]:
     names = getattr(model, "names", {}) or {}
-    # For standard 80-class COCO models, filter strictly to class 4 ('airplane')
     if len(names) >= 70 and str(names.get(4, "")).lower() == "airplane":
         return [4]
-    # For custom-trained aircraft models, allow all classes in the model
     return None
 
 
-def classify_detection(label: str, confidence: float, box: List[float], frame_w: int, frame_h: int) -> Dict[str, Any]:
+def analyze_visual_distress(frame, box: List[float]) -> Optional[str]:
+    """
+    Detect fire/explosion or heavy dark smoke plumes trailing the aircraft,
+    while ignoring normal aircraft in clear or cloudy skies.
+    """
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = box
+    bw = max(1.0, x2 - x1)
+    bh = max(1.0, y2 - y1)
+
+    pad_x, pad_y = bw * 0.25, bh * 0.25
+    rx1, ry1 = max(0, int(x1 - pad_x)), max(0, int(y1 - pad_y))
+    rx2, ry2 = min(w, int(x2 + pad_x)), min(h, int(y2 + pad_y))
+
+    roi = frame[ry1:ry2, rx1:rx2]
+    if roi.size == 0:
+        return None
+
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    total_px = float(roi.shape[0] * roi.shape[1])
+
+    # Luminous flame / explosion (handles compressed video colors: S >= 120, V >= 175)
+    fire_mask1 = cv2.inRange(hsv, np.array([0, 120, 175]), np.array([24, 255, 255]))
+    fire_mask2 = cv2.inRange(hsv, np.array([166, 120, 175]), np.array([180, 255, 255]))
+    fire_ratio = float(cv2.countNonZero(cv2.bitwise_or(fire_mask1, fire_mask2))) / total_px
+
+    # Thick dark/soot smoke plume (low saturation S <= 45, dark gray/black 12 <= V <= 75)
+    smoke_mask = cv2.inRange(hsv, np.array([0, 0, 12]), np.array([180, 45, 75]))
+    smoke_ratio = float(cv2.countNonZero(smoke_mask)) / total_px
+
+    if fire_ratio >= 0.11:
+        return f"Fire / explosion detected on aircraft ({fire_ratio * 100:.1f}% flame area)"
+    if fire_ratio >= 0.035 and smoke_ratio >= 0.12:
+        return "Engine fire and smoke plume detected"
+    if smoke_ratio >= 0.28:
+        return f"Heavy dark smoke plume trailing aircraft ({smoke_ratio * 100:.1f}% plume area)"
+    return None
+
+
+def analyze_crash_trajectory(cx: float, cy: float, frame_h: int) -> Optional[str]:
+    """
+    Require sustained downward plunge across 5 consecutive frames (> 30% of screen height)
+    so normal hand/camera motion never triggers a false danger call.
+    """
+    now = time.monotonic()
+    if _track_history and (now - _track_history[-1][2]) > 2.0:
+        _track_history.clear()
+
+    _track_history.append((cx, cy, now))
+    if len(_track_history) < 5 or frame_h <= 0:
+        return None
+
+    pts = list(_track_history)[-5:]
+    drops = [(pts[i + 1][1] - pts[i][1]) / frame_h for i in range(4)]
+    total_drop = (pts[-1][1] - pts[0][1]) / frame_h
+
+    if all(d > 0.05 for d in drops) and total_drop > 0.30:
+        return "Severe nose-dive / rapid crash descent detected"
+    return None
+
+
+def classify_detection(frame, label: str, confidence: float, box: List[float], frame_w: int, frame_h: int) -> Dict[str, Any]:
     low = label.lower()
     is_foreign = any(w in low for w in FOREIGN_WORDS)
     in_danger = any(w in low for w in DANGER_WORDS)
-    danger_reason = "Distress / damage signature detected" if in_danger else None
+    danger_reason = "Distress / damage class detected" if in_danger else None
+
+    if not in_danger and not is_foreign:
+        visual_reason = analyze_visual_distress(frame, box)
+        if visual_reason:
+            in_danger = True
+            danger_reason = visual_reason
+        else:
+            cx = (box[0] + box[2]) / 2.0
+            cy = (box[1] + box[3]) / 2.0
+            traj_reason = analyze_crash_trajectory(cx, cy, frame_h)
+            if traj_reason:
+                in_danger = True
+                danger_reason = traj_reason
 
     return {
         "is_foreign": is_foreign,
@@ -143,10 +216,10 @@ def evaluate_frame_threat(detections: List[Dict[str, Any]], frame_w: int, frame_
     foreign_list = [d for d in detections if d.get("is_foreign")]
     diag = math.hypot(frame_w, frame_h) or 1.0
 
-    # Flag collision danger only when two aircraft nearly touch (< 8% of frame diagonal)
+    # Imminent mid-air collision check (< 8% of frame diagonal)
     for i in range(len(detections)):
         for j in range(i + 1, len(detections)):
-            if detections[i]["confidence"] < 0.30 or detections[j]["confidence"] < 0.30:
+            if detections[i]["confidence"] < 0.25 or detections[j]["confidence"] < 0.25:
                 continue
             b1, b2 = detections[i]["box"], detections[j]["box"]
             c1 = ((b1[0] + b1[2]) / 2.0, (b1[1] + b1[3]) / 2.0)
@@ -201,7 +274,7 @@ def detect(model, frame) -> List[Dict[str, Any]]:
 
         conf = round(float(box.conf[0]), 4)
         label = str(model.names[int(box.cls[0])])
-        flags = classify_detection(label, conf, [x1, y1, x2, y2], w, h)
+        flags = classify_detection(frame, label, conf, [x1, y1, x2, y2], w, h)
         found.append({
             "label": label,
             "confidence": conf,

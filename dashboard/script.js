@@ -257,6 +257,9 @@ async function loadSensors() {
 }
 
 /* ---------- Commander Alert, Danger Alarm & Auto-Dialer System ---------- */
+let _dangerStreak = 0;
+let _foreignStreak = 0;
+
 const ALERT_SYS = {
   ctx: null,
   activeType: null,
@@ -394,20 +397,26 @@ const ALERT_SYS = {
     this.timer = null;
     this.callTimer = null;
     this.activeType = null;
+    _dangerStreak = 0;
+    _foreignStreak = 0;
     try { window.speechSynthesis?.cancel(); } catch (e) {}
     el('cmdAlertBox')?.remove();
   }
 };
 
-function evaluateThreatAndDanger(detections, moduleRiskScore = 0, threatAlert = null) {
+function evaluateThreatAndDanger(detections, moduleRiskScore = 0, threatAlert = null, immediate = false) {
   const list = Array.isArray(detections) ? detections : [];
-  if (list.length === 0) return;
+  if (list.length === 0) {
+    _dangerStreak = Math.max(0, _dangerStreak - 1);
+    _foreignStreak = Math.max(0, _foreignStreak - 1);
+    return;
+  }
 
   let foreignFound = null;
   let dangerFound = null;
 
   for (const d of list) {
-    if (num(d.confidence) !== null && d.confidence < 0.25) continue;
+    if (num(d.confidence) !== null && d.confidence < 0.14) continue;
     const lbl = String(d.label || d.class || d.affiliation || '').toLowerCase();
     const isForeign = d.is_foreign === true || /foreign|enemy|hostile|unknown|intruder|unidentified/.test(lbl);
     const isDanger = d.in_danger === true || /danger|distress|emergency|mayday|damaged|smoke|fire|crash/.test(lbl);
@@ -416,17 +425,28 @@ function evaluateThreatAndDanger(detections, moduleRiskScore = 0, threatAlert = 
   }
 
   if (threatAlert?.aircraft_in_danger || dangerFound) {
-    const msg = threatAlert?.reason
-      || `${dangerFound.danger_reason || 'Distress signature detected'} on ${dangerFound.label} (${pct(dangerFound.confidence)})`;
-    ALERT_SYS.triggerDangerCall(msg);
+    _dangerStreak++;
+    if (immediate || _dangerStreak >= 2) {
+      const msg = threatAlert?.reason
+        || `${dangerFound?.danger_reason || 'Confirmed distress'} on ${dangerFound?.label || 'Aircraft'} (${pct(dangerFound?.confidence)})`;
+      ALERT_SYS.triggerDangerCall(msg);
+    }
     return;
+  } else {
+    _dangerStreak = 0;
   }
 
   if (threatAlert?.foreign_detected || foreignFound) {
-    const msg = threatAlert?.reason || `Target: ${foreignFound?.label || 'Unidentified Aircraft'} (${pct(foreignFound?.confidence)} confidence)`;
-    ALERT_SYS.triggerForeignAlarm(msg);
+    _foreignStreak++;
+    if (immediate || _foreignStreak >= 2) {
+      const msg = threatAlert?.reason || `Target: ${foreignFound?.label || 'Unidentified Aircraft'} (${pct(foreignFound?.confidence)} confidence)`;
+      ALERT_SYS.triggerForeignAlarm(msg);
+    }
+  } else {
+    _foreignStreak = 0;
   }
 }
+
 /* ---------- module popups ---------- */
 const sel = (k, opts, cur) => `<select data-k="${k}">${opts.map(o => `<option${o === cur ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
 
@@ -462,7 +482,7 @@ function resHtml(k) {
       m3ImageHtml = `<h4>Detected Aircraft Location</h4><img class="big" src="${esc(imgSrc)}" alt="Detected aircraft location" style="margin-bottom:10px">`;
     }
     const dets = Array.isArray(m.prediction) ? m.prediction : (m.prediction?.detections || []);
-    evaluateThreatAndDanger(dets, m.risk_score, null);
+    evaluateThreatAndDanger(dets, m.risk_score, null, true);
   }
 
   return `<div class="res" style="--c:${b.color}"><div class="rh"><span>Risk ${pct(m.risk_score)}</span><span class="chip">${esc(b.label)}</span></div><div class="bar"><i style="width:${(num(m.risk_score) ?? 0) * 100}%"></i></div>
@@ -502,6 +522,8 @@ const TRACKER = {
 
 function startFrameLoop(videoEl, canvasEl, statEl, labelPrefix) {
   stopTrackerTimer();
+  _dangerStreak = 0;
+  _foreignStreak = 0;
   ALERT_SYS.init();
   const cap = document.createElement('canvas');
 
@@ -534,7 +556,7 @@ function startFrameLoop(videoEl, canvasEl, statEl, labelPrefix) {
           ? `${labelPrefix}: ${dets.length} aircraft recognized (${dets[0].label} ${(dets[0].confidence * 100).toFixed(0)}%, ${d.elapsed_ms} ms)`
           : `${labelPrefix}: Scanning airspace — no aircraft in view (${d.elapsed_ms} ms)`;
       }
-      evaluateThreatAndDanger(dets, 0, d.threat_alert);
+      evaluateThreatAndDanger(dets, 0, d.threat_alert, false);
     } catch (e) {
       if (statEl) statEl.textContent = `${labelPrefix} error: ` + errText(e);
     } finally {
@@ -592,7 +614,7 @@ function drawTrackedBoxes(cvs, detections, inferW, inferH, videoEl) {
 
   for (const d of detections) {
     if (!d.box || d.box.length < 4) continue;
-    if (num(d.confidence) !== null && d.confidence < 0.20) continue;
+    if (num(d.confidence) !== null && d.confidence < 0.14) continue;
 
     const x1 = offsetX + d.box[0] * sx;
     const y1 = offsetY + d.box[1] * sy;
@@ -806,7 +828,7 @@ function scanGo() {
     SC.last = d.image_id ? { id: d.image_id, name: SC.file?.name || 'scanned media', url: URL.createObjectURL(SC.file), annotatedUrl: annotatedImg } : null;
 
     const allDetections = d.kind === 'image' ? (d.detections || []) : (d.keyframes || []).flatMap(k => k.detections || []);
-    evaluateThreatAndDanger(allDetections, d.max_risk || 0, d.threat_alert);
+    evaluateThreatAndDanger(allDetections, d.max_risk || 0, d.threat_alert, true);
 
     log('ok', `Scan of ${SC.file?.name}: ${n} aircraft${d.kind === 'video' ? ' at peak' : ''} (${(d.elapsed_ms / 1000).toFixed(1)} s)`);
     toast(n ? `Scan complete: ${n} aircraft found.` : 'Scan complete: no aircraft found.', 'ok');
